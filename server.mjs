@@ -6,13 +6,18 @@ import { Chess } from "chess.js";
 
 const httpServer = createServer();
 
+// Add your Vercel domain to Render's CLIENT_URL environment variable.
+const allowedOrigins = [
+    "http://localhost:3000",
+    process.env.CLIENT_URL,
+].filter(Boolean);
+
 const io = new Server(httpServer, {
     cors: {
-        origin: process.env.CLIENT_URL || "http://localhost:3000",
+        origin: allowedOrigins,
         methods: ["GET", "POST"],
     },
 });
-
 
 const waitingQueue = [];
 const users = new Map();
@@ -36,17 +41,20 @@ function addToQueue(socketId) {
 
 function findPartner(socketId) {
     const gender = users.get(socketId);
+
+    if (!gender) return null;
+
     const preferredGender = gender === "girl" ? "boy" : "girl";
 
-    // First preference: opposite gender
+    // First preference: opposite gender.
     let index = waitingQueue.findIndex(
-        (id) => users.get(id) === preferredGender
+        (id) => id !== socketId && users.get(id) === preferredGender
     );
 
-    // Fallback: same gender
+    // Fallback: same gender.
     if (index === -1) {
         index = waitingQueue.findIndex(
-            (id) => users.get(id) === gender
+            (id) => id !== socketId && users.get(id) === gender
         );
     }
 
@@ -59,15 +67,27 @@ function tryMatch(socketId) {
     if (!users.has(socketId)) return;
     if (matches.has(socketId)) return;
 
+    const socket = io.sockets.sockets.get(socketId);
+
+    if (!socket || !socket.connected) return;
+
     const partnerId = findPartner(socketId);
 
     if (!partnerId) {
         addToQueue(socketId);
 
-        io.to(socketId).emit("queue-status", {
+        socket.emit("queue-status", {
             status: "searching",
         });
 
+        console.log("Waiting:", socketId);
+        return;
+    }
+
+    const partner = io.sockets.sockets.get(partnerId);
+
+    if (!partner || !partner.connected) {
+        tryMatch(socketId);
         return;
     }
 
@@ -82,14 +102,6 @@ function tryMatch(socketId) {
 
     matches.set(socketId, match);
     matches.set(partnerId, match);
-
-    const socket = io.sockets.sockets.get(socketId);
-    const partner = io.sockets.sockets.get(partnerId);
-
-    if (!socket || !partner) {
-        cancelMatch(roomId, "disconnect");
-        return;
-    }
 
     socket.join(roomId);
     partner.join(roomId);
@@ -114,33 +126,43 @@ function cancelMatch(roomId, reason) {
 
     if (!match) return;
 
+    // Remove the match for both players first.
     for (const playerId of match.players) {
         matches.delete(playerId);
     }
 
+    // Notify both players and put connected users back in queue.
     for (const playerId of match.players) {
-        const socket = io.sockets.sockets.get(playerId);
+        const playerSocket = io.sockets.sockets.get(playerId);
 
-        if (!socket || !users.has(playerId)) continue;
+        if (!playerSocket || !playerSocket.connected) continue;
 
-        socket.leave(roomId);
+        playerSocket.leave(roomId);
 
-        socket.emit("match-cancelled", { reason });
+        playerSocket.emit("match-cancelled", {
+            reason,
+        });
+
         addToQueue(playerId);
     }
 
-    // Try to pair both users again
-    for (const playerId of match.players) {
-        tryMatch(playerId);
-    }
-
     console.log("Match cancelled:", roomId, reason);
+
+    // Try to find new partners.
+    for (const playerId of match.players) {
+        if (users.has(playerId)) {
+            tryMatch(playerId);
+        }
+    }
 }
 
 io.on("connection", (socket) => {
     console.log("Connected:", socket.id);
 
-    socket.on("join-queue", ({ gender }) => {
+    // JOIN MATCHMAKING QUEUE
+    socket.on("join-queue", ({ gender } = {}) => {
+        console.log("Join queue:", socket.id, gender);
+
         if (gender !== "girl" && gender !== "boy") {
             socket.emit("queue-error", {
                 message: "Please select a valid gender.",
@@ -156,7 +178,8 @@ io.on("connection", (socket) => {
         tryMatch(socket.id);
     });
 
-    socket.on("play", ({ roomId }) => {
+    // ACCEPT MATCH
+    socket.on("play", ({ roomId } = {}) => {
         const match = matches.get(socket.id);
 
         if (!match || match.roomId !== roomId) return;
@@ -167,15 +190,25 @@ io.on("connection", (socket) => {
             acceptedCount: match.accepted.size,
         });
 
+        console.log(
+            "Player accepted:",
+            socket.id,
+            match.accepted.size
+        );
+
         if (match.accepted.size === 2) {
             for (const playerId of match.players) {
-                const playerSocket = io.sockets.sockets.get(playerId);
+                const playerSocket =
+                    io.sockets.sockets.get(playerId);
 
                 if (!playerSocket) continue;
 
                 playerSocket.emit("game-start", {
                     roomId,
-                    color: playerId === match.players[0] ? "white" : "black",
+                    color:
+                        playerId === match.players[0]
+                            ? "white"
+                            : "black",
                     fen: match.game.fen(),
                 });
             }
@@ -184,6 +217,7 @@ io.on("connection", (socket) => {
         }
     });
 
+    // SKIP MATCH
     socket.on("skip", ({ roomId } = {}) => {
         const match = matches.get(socket.id);
 
@@ -199,52 +233,16 @@ io.on("connection", (socket) => {
         });
     });
 
-    socket.on("disconnect", () => {
-        console.log("Disconnected:", socket.id);
-
-        removeFromQueue(socket.id);
-
-        const match = matches.get(socket.id);
-
-        if (match) {
-            const roomId = match.roomId;
-            const remainingPlayer = match.players.find(
-                (id) => id !== socket.id
-            );
-
-            for (const playerId of match.players) {
-                matches.delete(playerId);
-            }
-
-            if (remainingPlayer) {
-                const partnerSocket = io.sockets.sockets.get(remainingPlayer);
-
-                if (partnerSocket && users.has(remainingPlayer)) {
-                    partnerSocket.leave(roomId);
-
-                    partnerSocket.emit("partner-left");
-
-                    addToQueue(remainingPlayer);
-                    tryMatch(remainingPlayer);
-                }
-            }
-        }
-
-        users.delete(socket.id);
-    });
-
-    socket.on("make-move", ({ roomId, from, to, promotion }) => {
+    // CHESS MOVE
+    socket.on("make-move", ({ roomId, from, to, promotion } = {}) => {
         const match = matches.get(socket.id);
 
         if (!match || match.roomId !== roomId) return;
-
-        // Both players must accept first
         if (match.accepted.size !== 2) return;
 
         const playerColor =
             socket.id === match.players[0] ? "w" : "b";
 
-        // Only the player whose turn it is can move
         if (match.game.turn() !== playerColor) {
             socket.emit("move-error", {
                 message: "It is not your turn.",
@@ -279,15 +277,15 @@ io.on("connection", (socket) => {
             console.log(
                 `${move.color}: ${move.san} | Room: ${roomId}`
             );
-        } catch {
+        } catch (error) {
             socket.emit("move-error", {
                 message: "Illegal move.",
             });
         }
     });
 
-
-    socket.on("video-ready", ({ roomId }) => {
+    // WEBRTC: PEER READY
+    socket.on("video-ready", ({ roomId } = {}) => {
         const match = matches.get(socket.id);
 
         if (!match || match.roomId !== roomId) return;
@@ -296,35 +294,86 @@ io.on("connection", (socket) => {
         socket.to(roomId).emit("peer-ready");
     });
 
-    socket.on("video-offer", ({ roomId, offer }) => {
+    // WEBRTC: OFFER
+    socket.on("video-offer", ({ roomId, offer } = {}) => {
         const match = matches.get(socket.id);
 
         if (!match || match.roomId !== roomId) return;
         if (match.accepted.size !== 2) return;
 
-        socket.to(roomId).emit("video-offer", { offer });
+        socket.to(roomId).emit("video-offer", {
+            offer,
+        });
     });
 
-    socket.on("video-answer", ({ roomId, answer }) => {
+    // WEBRTC: ANSWER
+    socket.on("video-answer", ({ roomId, answer } = {}) => {
         const match = matches.get(socket.id);
 
         if (!match || match.roomId !== roomId) return;
         if (match.accepted.size !== 2) return;
 
-        socket.to(roomId).emit("video-answer", { answer });
+        socket.to(roomId).emit("video-answer", {
+            answer,
+        });
     });
 
-    socket.on("video-ice-candidate", ({ roomId, candidate }) => {
+    // WEBRTC: ICE CANDIDATE
+    socket.on(
+        "video-ice-candidate",
+        ({ roomId, candidate } = {}) => {
+            const match = matches.get(socket.id);
+
+            if (!match || match.roomId !== roomId) return;
+            if (match.accepted.size !== 2) return;
+
+            socket.to(roomId).emit("video-ice-candidate", {
+                candidate,
+            });
+        }
+    );
+
+    // DISCONNECT
+    socket.on("disconnect", () => {
+        console.log("Disconnected:", socket.id);
+
+        removeFromQueue(socket.id);
+
         const match = matches.get(socket.id);
 
-        if (!match || match.roomId !== roomId) return;
-        if (match.accepted.size !== 2) return;
+        if (match) {
+            const roomId = match.roomId;
 
-        socket.to(roomId).emit("video-ice-candidate", { candidate });
+            const remainingPlayer = match.players.find(
+                (id) => id !== socket.id
+            );
+
+            // Remove both match references.
+            for (const playerId of match.players) {
+                matches.delete(playerId);
+            }
+
+            if (remainingPlayer) {
+                const partnerSocket =
+                    io.sockets.sockets.get(remainingPlayer);
+
+                if (partnerSocket && users.has(remainingPlayer)) {
+                    partnerSocket.leave(roomId);
+
+                    partnerSocket.emit("partner-left");
+
+                    addToQueue(remainingPlayer);
+
+                    tryMatch(remainingPlayer);
+                }
+            }
+        }
+
+        users.delete(socket.id);
     });
-
 });
 
+// RENDER PORT
 const PORT = process.env.PORT || 4001;
 
 httpServer.listen(PORT, "0.0.0.0", () => {

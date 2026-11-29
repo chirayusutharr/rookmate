@@ -325,6 +325,8 @@ io.on("connection", (socket) => {
 
 });
 
-httpServer.listen(4001, () => {
-    console.log("Socket.IO server running on port 4001");
+const PORT = process.env.PORT || 4001;
+
+httpServer.listen(PORT, "0.0.0.0", () => {
+    console.log(`Socket.IO server running on port ${PORT}`);
 });

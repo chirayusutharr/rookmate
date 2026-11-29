@@ -11,7 +11,7 @@ export default function Navbar() {
             <ChessKnight size={25} />
           </div>
           <span className="text-xl font-bold tracking-tight">
-            chessmate<span className="text-[#b8d9c4]">.</span>
+            Rookmate<span className="text-[#b8d9c4]">.</span>
           </span>
         </Link>
 
